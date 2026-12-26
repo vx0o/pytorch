@@ -1,108 +1,127 @@
+"""Train and evaluate a tutorial-based CNN on CIFAR-10."""
+import argparse
+from pathlib import Path
+import random
+
 import torch
-import  torchvision
-import torchvision.transforms as transforms
-import matplotlib.pyplot as plt
-import numpy as np
-import torch.nn as nn
+from torch import nn
 import torch.nn.functional as F
-import torch.optim as optim
+from torch import optim
 
 
-transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
-#compose applies transformations in order
-#toTensor converts to tensor (3, 32, 32)
-#normalize normalizes the image, original pixel values are between 0 and 255, we want between -1 and 1
-
-
-batch_size = 4 # 4 images per batch
-
-trainset = torchvision.datasets.CIFAR10(root='./data', train=True, download=True, transform=transform)
-trainloader = torch.utils.data.DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=0)
-#num_workers is the number of subprocesses to use for data loading
-
-testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform)
-testloader = torch.utils.data.DataLoader(testset, batch_size=batch_size, shuffle=False, num_workers=0)
-
-
-#the difference between trainset and testset is that trainset is used for training and testset is used for testing
-
-classes = ("plane", "car", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck")
-
-
-
-
-def imshow(img):
-    img = img / 2 + 0.5 #unnormalize
-    npimg = img.numpy() #convert to numpy
-    plt.imshow(np.transpose(npimg, (1, 2, 0))) #it makes the image more readable
-    plt.show()
-    
-dataiter = iter(trainloader) # iter returns an iterator object that you can use to iterate over the data
-images, labels = next(dataiter) #next returns the next item in the iterator
-
-#show images
-# imshow(torchvision.utils.make_grid(images)) # imshow shows a grid of images
-
-#print labels 
-#print(" ".join(f'{classes[labels[j]]:5s}' for j in range(batch_size))) 
+CLASSES = ("plane", "car", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck")
 
 
 class Network(nn.Module):
     def __init__(self):
-        super(Network, self).__init__()
-        
-       #What do we put in the constructor? 
-        self.conv1 = nn.Conv2d(in_channels=3, out_channels=6, kernel_size=5)
-        self.pool = nn.MaxPool2d(2, 2) # 2x2 max pooling
-        self.conv2 =nn.Conv2d(in_channels=6, out_channels=16, kernel_size=5)
-        
-        #an affine operation is a linear combination of inputs and weightsy = Wx+b
-        self.fc1 = nn.Linear (in_features=16*5*5, out_features=120) # 16 is the number of output channels
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 6, 5)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(6, 16, 5)
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)
         self.fc2 = nn.Linear(120, 84)
         self.fc3 = nn.Linear(84, 10)
-        
-        #fc1 is the first fully connected layer
-        #fc2 is the second fully connected layer 
-        #fc3 is the third fully connected layer
-        
+
     def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x))) # conv1 is the first convolutional layer
-        x = self.pool(F.relu(self.conv2(x))) # conv2 is the second convolutional layer
-        x = torch.flatten(x, 1) # flatten all dimensions except the batch dimension
-        x = F.relu(self.fc1(x)) #
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = torch.flatten(x, 1)
+        x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x #x is the output 
-        
-net = Network()
-
-criterion = nn.CrossEntropyLoss()
-optimizer = optim.SGD(net.parameters(), lr=0.001, momentum=0.9)
+        return self.fc3(x)  # Raw logits for CrossEntropyLoss.
 
 
-for epoch in range(2): # loop over the dataset multiple times
-
-    running_loss = 0.0
-    for i, data in enumerate(trainloader, 0):
-        # get the inputs; data is a list of [inputs, labels]
-        inputs, labels = data
-
-        # zero the parameter gradients
+def train_epoch(model, loader, criterion, optimizer, device):
+    """Return mean training loss, weighted by the number of examples."""
+    model.train()
+    total_loss, total = 0.0, 0
+    for inputs, labels in loader:
+        inputs, labels = inputs.to(device), labels.to(device)
         optimizer.zero_grad()
-
-        # forward + backward + optimize
-        outputs = net(inputs)
-        loss = criterion(outputs, labels)
+        loss = criterion(model(inputs), labels)
         loss.backward()
         optimizer.step()
+        total_loss += loss.item() * labels.size(0)
+        total += labels.size(0)
+    if total == 0:
+        raise ValueError("Training loader is empty")
+    return total_loss / total
 
-        # print statistics
-        running_loss += loss.item()
-        if i % 2000 == 1999:    # print every 2000 mini-batches
-            print('[%d, %5d] loss: %.3f' %
-                  (epoch + 1, i + 1, running_loss / 2000))
-            running_loss = 0.
-            
-print('Finished Training')
-PATH = './cifar_net.pth'
-torch.save(net.state_dict(), PATH)
+
+@torch.no_grad()
+def evaluate(model, loader, device):
+    """Evaluate held-out predictions; count correct and total for each class."""
+    model.eval()
+    correct = torch.zeros(len(CLASSES), dtype=torch.long)
+    totals = torch.zeros_like(correct)
+    for inputs, labels in loader:
+        predictions = model(inputs.to(device)).argmax(dim=1).cpu()
+        labels = labels.cpu()
+        totals += torch.bincount(labels, minlength=len(CLASSES))
+        correct += torch.bincount(labels[predictions == labels], minlength=len(CLASSES))
+    total = int(totals.sum())
+    if total == 0:
+        raise ValueError("Evaluation loader is empty")
+    return int(correct.sum()) / total, correct, totals
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--checkpoint", default="cifar_net.pth")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--eval-only", action="store_true", help="Load checkpoint and evaluate without training")
+    args = parser.parse_args()
+    if args.epochs < 1 or args.batch_size < 1:
+        parser.error("epochs and batch size must be positive")
+
+    # Seed initial parameters and shuffling. GPU hardware and library versions
+    # can still introduce variation, so this is not a bitwise guarantee.
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device_name = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    if device_name == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is unavailable")
+    device = torch.device(device_name)
+
+    # Import here so the test suite does not need torchvision or dataset files.
+    from torchvision import datasets, transforms
+
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+    ])
+    test_data = datasets.CIFAR10(root=args.data_dir, train=False, download=True, transform=transform)
+    test_loader = torch.utils.data.DataLoader(test_data, batch_size=args.batch_size, shuffle=False)
+
+    model = Network().to(device)
+    checkpoint = Path(args.checkpoint)
+    if args.eval_only:
+        model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+    else:
+        train_data = datasets.CIFAR10(root=args.data_dir, train=True, download=True, transform=transform)
+        generator = torch.Generator().manual_seed(args.seed)
+        train_loader = torch.utils.data.DataLoader(
+            train_data, batch_size=args.batch_size, shuffle=True, generator=generator
+        )
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.SGD(model.parameters(), lr=0.001, momentum=0.9)
+        for epoch in range(args.epochs):
+            loss = train_epoch(model, train_loader, criterion, optimizer, device)
+            print(f"Epoch {epoch + 1}/{args.epochs}: training loss = {loss:.4f}")
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(model.state_dict(), checkpoint)
+        print(f"Saved model weights to {checkpoint}")
+
+    accuracy, correct, totals = evaluate(model, test_loader, device)
+    print(f"Held-out test accuracy: {accuracy:.2%} ({int(correct.sum())}/{int(totals.sum())})")
+    for label, hits, count in zip(CLASSES, correct.tolist(), totals.tolist()):
+        value = f"{hits / count:.2%}" if count else "N/A"
+        print(f"{label:>5}: {value} ({hits}/{count})")
+
+
+if __name__ == "__main__":
+    main()
